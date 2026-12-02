@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Security: Next.js 16.4.0 to 16.4.5 (and eslint-config-next to match). 16.4.0 is in the
+  affected range of ten published Next.js advisories, among them GHSA-2464-fhr4-w9xw
+  (critical, remote code execution in the image optimization API with SVG files) and
+  GHSA-673q-mjm6-r5xr (critical, remote code execution in `use cache` functions);
+  `next build` refuses to finish on an affected version. 16.4.5 is the first release outside
+  every range (`npm audit` reports 0 vulnerabilities).
+
 ## 0.1.0 — 2026-10-14
 
 First release.
