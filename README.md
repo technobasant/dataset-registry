@@ -195,6 +195,53 @@ A team that no longer depends on the dataset can unregister, which drops its pen
 - **The audit log** resists the application, not a database superuser, who can drop the
   trigger.
 
+## Use this in your system
+
+### The problem
+
+Three rules carry the design: nobody can depend on a dataset that nobody owns; a breaking change is a conversation, not an incident; and freshness is a promise with a clock.
+
+### What to copy
+
+| File | What it does | What to change for your system |
+|---|---|---|
+| [`api/internal/compat/compat.go`](api/internal/compat/compat.go), [`oracle.go`](api/internal/compat/oracle.go), [`validate.go`](api/internal/compat/validate.go) | Compares two JSON Schema contracts on validity sets, reports each change with a BACKWARD and a FORWARD verdict, and calls keywords it cannot reason about breaking both ways. The oracle validates generated probe documents with a real validator | The default mode. The contract language, if it is not JSON Schema (Avro and Protobuf are not supported) |
+| [`api/internal/compat/cases.json`](api/internal/compat/cases.json), [`compat_test.go`](api/internal/compat/compat_test.go) | 51 hand-labelled changes; the test fails on a label the oracle disagrees with, on any false negative, and on an over-report not marked `known_conservative` | Add the changes your teams make, with a `backward` and a `forward` label of `breaking` or `safe` |
+| [`api/internal/changereq/changereq.go`](api/internal/changereq/changereq.go) | The change-request state machine: open, approved, published, rejected, withdrawn; a request with no consumers to ask starts approved | Nothing in the states; wire the events to your own review flow |
+| [`api/migrations/00001_init.sql`](api/migrations/00001_init.sql) | Datasets, schema versions, consumers, change requests and reviews, jobs, lineage edges, SLO transitions; a partial unique index allowing one open or approved request per dataset; an append-only `audit_log` guarded by triggers | Names, and the team and owner columns |
+| [`api/internal/lineage/lineage.go`](api/internal/lineage/lineage.go), [`spec/`](api/internal/lineage/spec) | Validates an OpenLineage RunEvent against the 2-0-2 schema, records edges and the last write, answers N-hop queries | The producer URIs your pipelines send |
+| [`api/internal/freshness/freshness.go`](api/internal/freshness/freshness.go) | `Classify`: healthy up to 75% of the SLO, `at_risk` above that, `breached` above the SLO; an interval evaluator that records each change | The at-risk ratio and the interval |
+| [`deploy/rules.yml`](deploy/rules.yml), [`deploy/prometheus.yml`](deploy/prometheus.yml) | `DatasetFreshnessSLOBreached` (page) and `DatasetFreshnessAtRisk` (ticket, after 5 m) over `registry_dataset_slo_status` | Severities, the `for:` duration, the scrape target |
+| [`api/openapi/openapi.yaml`](api/openapi/openapi.yaml), [`redocly.yaml`](redocly.yaml) | OpenAPI 3.1 for the API, including `POST /api/v1/datasets/{id}/compatibility-check`, "What proposing this schema would do, without storing it" | Servers and the auth scheme |
+| [`docs/adr/`](docs/adr) | Six decision records with context, decision and consequences | Replace the context with yours; keep the structure |
+
+### Checks to run against your own system
+
+The checker's test runs every pair you add to `cases.json` through the oracle and the checker, so a label you got wrong or a change the checker would pass as safe fails the run. `make test-go` is the repository's command; the checker alone is `./internal/compat`, and the integration tests in the other packages need Docker:
+
+```bash
+cd api && go test -race -count=1 ./...
+```
+
+### Decisions to carry over
+
+* **Define compatibility on validity sets, default to FORWARD, and never let a breaking change pass as safe.** "0 false negatives on 51 hand-labelled changes in BACKWARD, FORWARD and FULL", with labels confirmed by "an oracle that ran 8,092 probe documents through a real validator"; the price is "2 of 51 per direction (96.1% accuracy)". Measured in [MEASUREMENTS.md, section 5](MEASUREMENTS.md#5-compatibility-checker-accuracy) and the README's [measurements table](#what-the-measurements-say); decision in [ADR 3](docs/adr/0003-json-schema-validity-sets.md).
+* **Ask the people a breaking change affects instead of rejecting it.** "Blocking pushes teams to `_v2` tables and contracts that describe nothing; asking the people affected keeps the contract true". A change with no registered consumers starts `approved`, and an admin cannot acknowledge for a team. Decision in [ADR 4](docs/adr/0004-acknowledgement-not-block.md), table in the README's [Decisions](#decisions).
+* **Measure staleness from the last successful write, on an interval.** "7.5 s p50 and 14.9 s max at the 15 s default"; "The default interval (15 s) therefore adds up to 15 s on top of whatever SLO an owner sets". Measured in [MEASUREMENTS.md, section 4](MEASUREMENTS.md#4-freshness-breach-detection-delay), decision in [ADR 5](docs/adr/0005-freshness-from-last-successful-write.md).
+* **Take lineage from OpenLineage instead of a custom format.** "Airflow, dbt, Spark and Flink already emit it; unowned datasets fall out for free". Ingest held "8,782 events/s from 32 clients at p50 3.1 ms, p95 6.8 ms; 0 errors in 180,000 events". Measured in [MEASUREMENTS.md, section 1](MEASUREMENTS.md#1-openlineage-ingest), decision in [ADR 2](docs/adr/0002-openlineage-not-custom-lineage.md).
+* **Evaluate every SLO on a fixed tick, and know where it stops scaling.** "A mass status change across 10,000 SLOs: 3.1 s, one transaction per transition", and "That is the first thing to batch if the registry grows." Measured in [MEASUREMENTS.md, section 4](MEASUREMENTS.md#4-freshness-breach-detection-delay), README [measurements table](#what-the-measurements-say).
+
+### What this does not cover
+
+From [Limits](#limits):
+
+* Authentication is a development issuer: anyone who can reach `/api/v1/dev/tokens` when it is enabled can mint any role, tokens are HS256 with one shared key, and reads are open.
+* Freshness means a pipeline said `COMPLETE`. A job that writes nothing and reports success keeps its dataset fresh, and the registry trusts producers' clocks.
+* The checker is structural. `$ref`, `anyOf`/`oneOf`, `patternProperties`, `multipleOf` and changed regular expressions are treated as breaking both ways, and a real corpus with heavy `$ref` use would see many false alarms.
+* The labelled set was written by the same person as the checker; it is not a sample of real-world schema changes.
+* A consumer that never answers blocks the owner: there is no expiry or escalation, and consumers registered after a change request opened are not asked about it.
+* Lineage only grows, facets are ignored, and every figure comes from one host with no network latency. The audit log resists the application, not a database superuser.
+
 ## Roadmap
 
 - OIDC token verification with group-to-role mapping; separate pipeline credentials.
